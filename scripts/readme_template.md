@@ -1,7 +1,7 @@
-# {name}
+{icon_header}# {name}
 {badges}
 {description}
-
+{header_clear}{screenshots_section}
 ## Features
 
 {features}

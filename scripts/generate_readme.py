@@ -22,6 +22,7 @@ Requires: PyYAML  (pip install pyyaml)
 
 import argparse
 import difflib
+import html
 import sys
 import os
 from urllib.parse import quote
@@ -64,7 +65,20 @@ FAMILY = [
 def load_config(repo_dir: str) -> dict:
     config_path = os.path.join(repo_dir, "readme_config.yml")
     with open(config_path, "r", encoding="utf-8") as f:
-        return yaml.safe_load(f)
+        config = yaml.safe_load(f)
+
+    # The launch button is tinted with the app's own brand colour, which already
+    # exists in icon_config.yml — the same value the launcher icon is generated
+    # from. Read here rather than in the builder so builders keep taking only the
+    # config dict. ninja_material has no icon_config.yml and needs none: it is a
+    # library with no web_url, so no button is ever built for it.
+    icon_config_path = os.path.join(repo_dir, "icon_config.yml")
+    if os.path.exists(icon_config_path):
+        with open(icon_config_path, "r", encoding="utf-8") as f:
+            icon_config = yaml.safe_load(f) or {}
+        config["_brand_color"] = icon_config.get("brand_color")
+
+    return config
 
 
 def load_template() -> str:
@@ -116,14 +130,80 @@ def build_features(features: list) -> str:
     return "\n".join(f"- {item}" for item in features)
 
 
+def build_icon_header(config: dict) -> str:
+    # Opt-in per app via `icon:`. Floated right of the title rather than placed
+    # above it, so it costs no vertical space before the description. GitHub's
+    # sanitizer keeps `align` and `width` on <img>, and its own stylesheet adds
+    # a 20px gutter via `.markdown-body img[align=right]`.
+    icon = config.get("icon")
+    if not icon:
+        return ""
+    src = html.escape(icon, quote=True)
+    alt = html.escape(f'{config["name"]} app icon', quote=True)
+    return f'<img src="{src}" alt="{alt}" align="right" width="96">\n\n'
+
+
+def build_header_clear(config: dict) -> str:
+    # Closes the float opened by build_icon_header, so whatever follows starts at
+    # the left margin instead of wrapping into the gap beside the icon. Only
+    # needed when there is an icon to clear.
+    return '\n<br clear="all">\n' if config.get("icon") else ""
+
+
+def build_screenshots_section(config: dict) -> str:
+    # A plain row of fixed-width images, deliberately not a table.
+    #
+    # Measured on live github.com: a table whose header row holds caption TEXT
+    # renders its images at 27.1% width spread in a 349px README column and
+    # overflows the container, because uneven caption lengths drive the column
+    # widths. The same table with images in the header shows 0%. A plain row
+    # renders at exactly the specified px at every column from 838px down to
+    # 310px (mobile web), with no spread and no overflow — so captions live in
+    # `alt`/`title`, both of which survive the sanitizer, instead of in cells.
+    #
+    # `alt` is not optional: GitHub wraps every image in a link to itself, so an
+    # image without it ships a link with no accessible name.
+    #
+    # Returns "" when an app has no screenshots (tvninja today), so that the
+    # heading is omitted entirely rather than left standing above nothing.
+    screenshots = config.get("screenshots", [])
+    if not screenshots:
+        return ""
+
+    width = config.get("screenshot_width", 200)
+    lines = []
+    for shot in screenshots:
+        # Escaped because these land inside HTML attributes. A caption containing
+        # a double quote would otherwise close the attribute early and silently
+        # drop `width`, and --check would still pass because the generated file
+        # matches itself. Captions are free text in each app's config, so this is
+        # reachable; `&` must be escaped for the same reason.
+        src = html.escape(shot["file"], quote=True)
+        caption = html.escape(shot["caption"], quote=True)
+        lines.append(
+            f'<img src="{src}" alt="{caption}" title="{caption}" width="{width}">'
+        )
+    images = "\n".join(lines)
+    return f'\n## Screenshots\n\n<p align="center">\n{images}\n</p>\n'
+
+
 def build_web_section(config: dict) -> str:
     url = config.get("web_url")
     if not url:
         return ""
     name = config["name"]
+    colour = (config.get("_brand_color") or "#2EA44F").lstrip("#")
+    # shields.io escaping: "-" doubles, "_" doubles, the rest is percent-encoded.
+    label = quote(f"Launch {name}".replace("_", "__").replace("-", "--"), safe="")
+    # `logo=pwa` claims the app installs, so it is opt-in per app via `pwa: true`
+    # and should only be set where the deployed build really registers a service
+    # worker and links a standalone manifest. shields renders the mark in
+    # whitesmoke on a coloured badge, so no logoColor is needed.
+    logo = "&logo=pwa" if config.get("pwa") else ""
+    badge = f"https://img.shields.io/badge/{label}-{colour}?style=for-the-badge{logo}"
     note = config.get("web_note", "")
     note_block = f"\n> {note}\n" if note else ""
-    return f"\n## Try it Online\n\n**[Launch {name}]({url})**\n{note_block}"
+    return f"\n## Try it Online\n\n[![Launch {name}]({badge})]({url})\n{note_block}"
 
 
 def build_download_section(config: dict) -> str:
@@ -198,9 +278,12 @@ def build_izzyondroid_section(config: dict) -> str:
 
 def generate(config: dict, template: str) -> str:
     return template.format(
+        icon_header=build_icon_header(config),
         name=config["name"],
         badges=build_badges(config),
         description=config["description"],
+        header_clear=build_header_clear(config),
+        screenshots_section=build_screenshots_section(config),
         features=build_features(config["features"]),
         web_section=build_web_section(config),
         download_section=build_download_section(config),
