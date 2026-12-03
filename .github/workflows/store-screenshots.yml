@@ -1,0 +1,267 @@
+name: Ninja Store Screenshots
+
+# Shared store-screenshot runner for the ninja apps, called from a thin shim in each repo
+# (the same pattern as android-e2e.yml / readme-sync.yml). It builds the app's profile APK
+# with its integration test as the entry point, boots an emulator, and takes the Google
+# Play / F-Droid / README pictures of staged content with scripts/ci/store_screenshots.sh.
+# The pictures are a run artifact only; nothing under metadata/ is touched by this workflow.
+#
+# Naming follows the convention already in this folder: a hyphen means "shared,
+# workflow_call"; an underscore (store_screenshots.yml in an app repo) means "this repo's
+# own trigger". Do not add a trigger here: the callers own theirs. A run takes a while, so
+# an app should start it only on dispatch or on a pull request carrying the `screenshots`
+# label (a job-level `if` in the shim), never on every pull request. A workflow_dispatch
+# shim cannot be dispatched until it is on the app's default branch; the labelled pull
+# request is the way to a first run.
+#
+# What every picture looks like, so the three apps' listings read as one family: a Pixel 4a
+# profile emulator (1080x2340, 440 dpi, API 34 by default), dark mode, gesture navigation
+# (the API 34 emulator default), and SystemUI demo mode: a fixed clock (the platform
+# default, the Android major version as the hour, so 14:00 on API 34, not 12:00), full
+# battery and signal, no notifications. The app's own palette is staged by the test
+# (Material You off); `theme-probe` then checks the pixels. A picture of any other size, or
+# a short count, fails the job.
+#
+# CI is the source of record. A local AVD run is for debugging only: it shows the local
+# Android version's hour (15:00 on Android 15) and must not be mixed into a committed set.
+#
+# What the job runs, and from where. The job checks out this repository a second time, at
+# the exact commit the caller referenced (`job.workflow_sha`, the commit of THIS workflow
+# file, not of the calling workflow), into `.ninja-material-ci/`, and runs
+# scripts/ci/store_screenshots.sh and scripts/ci/loop_stream.py from there. So a caller
+# pinned to `@main` gets main's scripts, and the YAML and the scripts can never drift apart.
+#
+# Optional hook in the app: an executable scripts/ci/shots_hook.sh is started in the
+# background before `flutter drive` and waited for after it (see the script header).
+on:
+  workflow_call:
+    inputs:
+      app-name:
+        description: 'App name, used only to label the run'
+        required: true
+        type: string
+      package:
+        description: >
+          The app's Android application id (for example io.github.giuig.auraninja). The
+          script scans logcat for crashes and ANRs of this package, and installs the APK
+          with `adb install -g` so every runtime permission is granted.
+        required: true
+        type: string
+      expected-shots:
+        description: >
+          How many valid PNGs the run must produce. Fewer fails the job, so a test that
+          silently skipped a screen cannot pass.
+        required: true
+        type: number
+      target:
+        description: >
+          The integration test that walks the app and prints `E2E_METRIC store_shot=<name>`
+          at each screen. It is also the profile APK's entry point, so it is not a user
+          build.
+        required: false
+        type: string
+        default: 'integration_test/store_screenshots_test.dart'
+      shot-width:
+        description: 'Required width of every picture, in pixels (the Pixel 4a profile is 1080).'
+        required: false
+        type: number
+        default: 1080
+      shot-height:
+        description: 'Required height of every picture, in pixels (the Pixel 4a profile is 2340).'
+        required: false
+        type: number
+        default: 2340
+      theme-probe:
+        description: >
+          Post-capture palette check, "RRGGBB" or "RRGGBB@shot,shot": the colour the app's
+          ColorScheme.fromSeed(...).primary resolves to in dark mode (the resolved primary,
+          not the seed), and optionally the pictures to look in (default: all). Each must
+          contain enough pixels near that colour, anywhere in the picture. It proves the
+          wallpaper's Material You palette did not take over, not that the colour is in
+          the right place. Empty skips the check.
+        required: false
+        type: string
+        default: ''
+      seed-assert:
+        description: >
+          A literal string that must still appear in the app's lib/main.dart, for example
+          `defaultSeedColor: Colors.indigo.shade400`. The test cannot import the seed (it
+          is a call argument), so it repeats the colour; this fails the job when the app's
+          seed moves and the test's copy has gone stale. Empty skips the check.
+        required: false
+        type: string
+        default: ''
+      flutter-version:
+        description: >
+          Flutter SDK version. Defaults to the fleet toolchain, the same default as
+          android-e2e.yml and app-ci.yml.
+        required: false
+        type: string
+        default: '3.41.5'
+      api-level:
+        description: >
+          Android API level of the emulator image (google_apis, x86_64). It sets the demo
+          clock (the major version as the hour), so changing it changes every picture.
+        required: false
+        type: string
+        default: '34'
+      pre-build:
+        description: >
+          Optional shell command run after `flutter pub get` and before the APK build, from
+          the app's root. For an app that must patch a vendored package first (auraninja:
+          `bash scripts/patch_soloud.sh`).
+        required: false
+        type: string
+        default: ''
+      local-stream:
+        description: >
+          Start scripts/ci/loop_stream.py on the runner before the test: an endless MP3
+          stream standing in for a live station, reachable from the emulator as
+          http://10.0.2.2:8099/stream.
+        required: false
+        type: boolean
+        default: false
+      timeout-minutes:
+        description: 'Job timeout.'
+        required: false
+        type: number
+        default: 40
+      ninja-material-ref:
+        description: >
+          Escape hatch. Normally empty, and the scripts come from the commit this workflow
+          was called at (see the header). If `job.workflow_sha` is ever empty in a run, the
+          checkout falls back to `main`. Set this to pin a ref by hand.
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: store-screenshots-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  shots:
+    name: ${{ inputs.app-name }} - screenshots
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    env:
+      # Read by scripts/ci/store_screenshots.sh. Inputs go through env, not interpolated
+      # into the script text, so a value with a quote or a `$` cannot change what runs.
+      SHOTS_PACKAGE: ${{ inputs.package }}
+      SHOTS_TARGET: ${{ inputs.target }}
+      SHOTS_EXPECTED: ${{ inputs.expected-shots }}
+      SHOTS_WIDTH: ${{ inputs.shot-width }}
+      SHOTS_HEIGHT: ${{ inputs.shot-height }}
+      SHOTS_THEME_PROBE: ${{ inputs.theme-probe }}
+      SHOTS_LOCAL_STREAM: ${{ inputs.local-stream && '1' || '0' }}
+      SHOTS_TOOLS_DIR: .ninja-material-ci/scripts/ci
+      SEED_ASSERT: ${{ inputs.seed-assert }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # The scripts, from the same commit as this workflow file. See the header.
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ job.workflow_repository || 'Giuig/ninja_material' }}
+          ref: ${{ inputs.ninja-material-ref || job.workflow_sha || 'main' }}
+          path: .ninja-material-ci
+
+      - name: Seed colour still matches the test
+        if: inputs.seed-assert != ''
+        run: |
+          if ! grep -qF -- "$SEED_ASSERT" lib/main.dart; then
+            echo "::error::lib/main.dart no longer contains: $SEED_ASSERT"
+            echo "The app's seed colour moved; update the test's copy of it, then this input."
+            exit 1
+          fi
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      # Pinned like build-app.yml: the runner image's default Java moves under us.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ inputs.flutter-version }}
+          channel: stable
+          cache: true
+
+      - run: flutter pub get
+
+      - name: Pre-build
+        if: inputs.pre-build != ''
+        run: ${{ inputs.pre-build }}
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties', 'pubspec.lock') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      # A PROFILE build: no debug banner, no layout-overflow stripes, and the
+      # release station list. The integration test is the entry point, so this is
+      # not a user build. Built before the emulator boots so the native x86_64
+      # build does not run against the emulator's clock.
+      - name: Build profile APK
+        env:
+          GRADLE_OPTS: '-Xmx3G'
+        run: flutter build apk --profile --target "$SHOTS_TARGET" --target-platform android-x64
+
+      # The Pixel 4a hardware profile is 1080x2340 at 440 dpi. If this runner's
+      # command-line tools do not list it, fall back to the same size and density
+      # on the default profile; the script fails closed on any other picture size.
+      - name: Device profile
+        id: device
+        run: |
+          avdmanager="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/avdmanager"
+          if [ -x "$avdmanager" ] && "$avdmanager" list device -c | grep -qx pixel_4a; then
+            echo "profile=pixel_4a" >> "$GITHUB_OUTPUT"
+            echo "options=" >> "$GITHUB_OUTPUT"
+            echo "device profile: pixel_4a"
+          else
+            echo "profile=pixel_5" >> "$GITHUB_OUTPUT"
+            echo "options=-skin 1080x2340 -prop qemu.sf.lcd_density=440" >> "$GITHUB_OUTPUT"
+            echo "device profile: pixel_4a not listed, using an explicit 1080x2340 skin at 440 dpi"
+          fi
+
+      - name: Take the screenshots
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ inputs.api-level }}
+          target: google_apis
+          arch: x86_64
+          profile: ${{ steps.device.outputs.profile }}
+          ram-size: 4096M
+          # Real animation speed: the pictures should show the app as a phone does.
+          disable-animations: false
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -no-boot-anim ${{ steps.device.outputs.options }}
+          script: bash .ninja-material-ci/scripts/ci/store_screenshots.sh
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Store screenshots"
+            if [ -f store-screenshots/summary.md ]; then cat store-screenshots/summary.md; else echo "no summary (the emulator step did not reach the script)"; fi
+            if [ -f store-screenshots/manifest.json ]; then echo; echo '```json'; cat store-screenshots/manifest.json; echo '```'; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: store-screenshots
+          path: store-screenshots/
+          if-no-files-found: warn
