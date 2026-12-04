@@ -10,6 +10,17 @@ on:
       - main
 
 jobs:
+  # The capture script's occlusion check, run here rather than in app-ci.yml: that one is
+  # shared by every app, and this covers a script only this repo owns. No emulator and no
+  # Flutter needed - the check is shell, and the test feeds it recorded focus strings.
+  capture-check:
+    name: store-screenshots occlusion check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: An occluded screenshot must fail the capture
+        run: bash scripts/ci/test_store_screenshots.sh
+
   ci:
     uses: ./.github/workflows/app-ci.yml
     with:
