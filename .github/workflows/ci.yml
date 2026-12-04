@@ -21,6 +21,43 @@ jobs:
       - name: An occluded screenshot must fail the capture
         run: bash scripts/ci/test_store_screenshots.sh
 
+  # The other check this repo owns outright: generate_readme.py refusing to emit
+  # the `logo=pwa` badge for an app whose web/manifest.json cannot back it. Same
+  # reasoning as capture-check — shell and Python only, no Flutter, no emulator.
+  #
+  # readme-sync.yml already runs the generator per app, so the rule is enforced
+  # on every app's pull request; this job is what keeps the rule itself honest.
+  # It earned its place: the badge's old criterion demanded a registered service
+  # worker, which no ninja app has ever had, and nothing noticed for months.
+  pwa-claim-check:
+    name: PWA badge claim check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install PyYAML
+        # Same dependency as readme-sync.yml: the test imports the generator.
+        run: pip install pyyaml
+      - name: "A false `pwa: true` must fail the generator"
+        run: python scripts/ci/test_generate_readme_pwa.py
+
+  # The release gate this repo owns: version-bump.yml refusing to tag an app
+  # whose new versionCode has no changelog. Its own job rather than a step of
+  # pwa-claim-check, so a red tick names which gate broke. No pip: the gate and
+  # its test import only the standard library.
+  changelog-gate-check:
+    name: Changelog gate check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: A bump without a changelog must be refused
+        run: python scripts/ci/test_changelog_gate.py
+
   ci:
     uses: ./.github/workflows/app-ci.yml
     with:
