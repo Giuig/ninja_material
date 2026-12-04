@@ -68,6 +68,33 @@ jobs:
             echo "HAS_CHANGED=true" >> $GITHUB_OUTPUT
           fi
 
+      # The changelog gate. Deliberately the last thing before the tag: once the
+      # tag is pushed, Build APK and Deploy Web are dispatched off it, and the
+      # version is published. A missing changelog has to stop the release here,
+      # while nothing has gone out yet.
+      #
+      # Only the three store apps reach this - auraninja, tvninja, decisioninja
+      # all call this workflow, and ninja_material does not (it is a package with
+      # no store metadata, and releases through its own version_bump.yml).
+      #
+      # The gate lives in ninja_material so there is one copy rather than three,
+      # which means checking it out into the app's own tree. The directory is
+      # untracked and nothing in this job commits content - the steps below push
+      # a tag, not a tree - so it cannot end up in a release.
+      - name: Check out ninja_material for the changelog gate
+        if: steps.check.outputs.HAS_CHANGED == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: Giuig/ninja_material
+          ref: main
+          path: .ci-ninja-material
+
+      - name: A version bump must carry its changelog
+        if: steps.check.outputs.HAS_CHANGED == 'true'
+        # No setup-python and no pip: the gate imports only os, re and sys, so
+        # the runner's python3 is enough.
+        run: python3 .ci-ninja-material/scripts/ci/changelog_gate.py .
+
       - name: Create Tag
         if: steps.check.outputs.HAS_CHANGED == 'true'
         run: |

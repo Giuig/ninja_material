@@ -23,6 +23,7 @@ Requires: PyYAML  (pip install pyyaml)
 import argparse
 import difflib
 import html
+import json
 import sys
 import os
 from urllib.parse import quote
@@ -77,6 +78,11 @@ def load_config(repo_dir: str) -> dict:
         with open(icon_config_path, "r", encoding="utf-8") as f:
             icon_config = yaml.safe_load(f) or {}
         config["_brand_color"] = icon_config.get("brand_color")
+
+    # The PWA validator needs the repo's web/manifest.json. Carried on the
+    # config for the same reason as _brand_color: builders and validators
+    # keep taking only the config dict.
+    config["_repo_dir"] = repo_dir
 
     return config
 
@@ -187,6 +193,97 @@ def build_screenshots_section(config: dict) -> str:
     return f'\n## Screenshots\n\n<p align="center">\n{images}\n</p>\n'
 
 
+# What a manifest needs before an install is even plausible. Measured on all
+# three deployed apps, which install: `display: standalone` with 192 and 512
+# icons over HTTPS. `fullscreen` and `minimal-ui` are allowed alongside it as the
+# rest of the standalone family rather than from a measurement - no app here uses
+# them. Whether Chrome also wants something not listed here is not settled from
+# this file: scripts/ci/pwa_live_check.mjs asks the browser itself, and this list
+# is deliberately the weaker, repo-side half.
+PWA_DISPLAYS = ("standalone", "fullscreen", "minimal-ui")
+PWA_ICON_SIZES = ("192x192", "512x512")
+# What `flutter create` leaves behind. An app claiming it installs must not offer
+# this as its own description - auraninja and decisioninja both did until
+# 2026-12-04.
+PWA_BOILERPLATE_DESCRIPTION = "A new Flutter project."
+
+
+def validate_pwa_claim(config: dict) -> list:
+    """Problems that make `pwa: true` a false claim. Empty list means it holds.
+
+    This runs on every generate AND every --check, so the badge cannot be emitted
+    by an app whose manifest does not support it. That is the point: the rule used
+    to live only in a comment, and for months it asked for something (a registered
+    service worker) that no app in the fleet has ever had.
+
+    What this CANNOT check is the live page: beforeinstallprompt firing needs a
+    browser against the deployed URL, which is scripts/ci/pwa_live_check.mjs. This
+    covers the regressions a developer can cause from the repo alone.
+    """
+    if not config.get("pwa"):
+        return []
+
+    repo_dir = config.get("_repo_dir")
+    if not repo_dir:
+        return ["pwa: true but the config carries no _repo_dir to resolve web/ against"]
+
+    path = os.path.join(repo_dir, "web", "manifest.json")
+    if not os.path.exists(path):
+        return ["pwa: true but there is no web/manifest.json to install from"]
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            manifest = json.load(f)
+    except (ValueError, OSError) as e:
+        return ["pwa: true but web/manifest.json could not be read: %s" % e]
+    if not isinstance(manifest, dict):
+        return ["pwa: true but web/manifest.json is not a JSON object"]
+
+    problems = []
+
+    display = manifest.get("display")
+    if display not in PWA_DISPLAYS:
+        problems.append(
+            "pwa: true but web/manifest.json display is %r; this check allows"
+            " only %s" % (display, ", ".join(PWA_DISPLAYS)))
+
+    sizes = set()
+    srcs = {}
+    for icon in manifest.get("icons") or []:
+        if isinstance(icon, dict):
+            declared = str(icon.get("sizes", "")).split()
+            sizes.update(declared)
+            for s in declared:
+                srcs.setdefault(s, icon.get("src"))
+    missing = [s for s in PWA_ICON_SIZES if s not in sizes]
+    if missing:
+        problems.append(
+            "pwa: true but web/manifest.json has no %s icon"
+            % " and no ".join(missing))
+
+    # Declared is not the same as present. A manifest naming the right sizes
+    # while the files are gone leaves Chrome unable to install, and the manifest
+    # alone reads as correct - so the files are checked, not just the entries.
+    for size in PWA_ICON_SIZES:
+        src = srcs.get(size)
+        if not src:
+            continue
+        if src.startswith(("http://", "https://", "//", "data:")):
+            continue  # Hosted elsewhere; nothing in web/ to look for.
+        if not os.path.exists(os.path.join(repo_dir, "web", src.lstrip("/"))):
+            problems.append(
+                "pwa: true but the %s icon web/manifest.json points at (%s) is not"
+                " in web/" % (size, src))
+
+    if manifest.get("description") == PWA_BOILERPLATE_DESCRIPTION:
+        problems.append(
+            "pwa: true but web/manifest.json still carries the boilerplate"
+            " description %r, which is the description the app offers a browser"
+            " for its own install UI"
+            % PWA_BOILERPLATE_DESCRIPTION)
+
+    return problems
+
+
 def build_web_section(config: dict) -> str:
     url = config.get("web_url")
     if not url:
@@ -196,14 +293,17 @@ def build_web_section(config: dict) -> str:
     # shields.io escaping: "-" doubles, "_" doubles, the rest is percent-encoded.
     label = quote(f"Launch {name}".replace("_", "__").replace("-", "--"), safe="")
     # `logo=pwa` claims the app installs, so it is opt-in per app via `pwa: true`.
-    # Set it only where the DEPLOYED build is actually installable, and measure
-    # that rather than infer it: beforeinstallprompt must fire on the live page.
-    # That needs HTTPS plus a standalone manifest with 192 and 512 icons. It does
-    # NOT need a service worker, and no ninja app has one: Flutter serves only its
-    # cleanup stub, which unregisters itself on activate and caches nothing, so
-    # navigator.serviceWorker.getRegistrations() comes back empty. Measured for all
-    # three apps on 2026-12-04; the previous wording here demanded a registered
-    # service worker and so contradicted every app it governed.
+    # Two checks hold that claim up, because a comment did not: this rule once
+    # demanded a registered service worker, and none of the three deployed apps has
+    # one - getRegistrations() returns 0 on all of them, while Chrome offers to
+    # install all of them - so it contradicted every app it governed while auraninja
+    # carried the mark.
+    #   - validate_pwa_claim above, on every generate and --check: the manifest must
+    #     have a standalone-family display, both icon sizes, and not Flutter's
+    #     boilerplate description.
+    #   - scripts/ci/pwa_live_check.mjs, against the deployed URL: beforeinstallprompt
+    #     must actually fire. It needs a deployed site, so it cannot be a PR check.
+    # On the three apps measured, none of this needed a service worker.
     # shields renders the mark in whitesmoke on a coloured badge, so no logoColor.
     logo = "&logo=pwa" if config.get("pwa") else ""
     badge = f"https://img.shields.io/badge/{label}-{colour}?style=for-the-badge{logo}"
@@ -385,6 +485,40 @@ def resolve_repos(requested: str) -> list:
     return repos
 
 
+def pwa_urls() -> list:
+    """(slug, web_url) for every family repo whose config claims `pwa: true`.
+
+    FAMILY is already the one list of ninja repos, so the live check gets its
+    targets from here rather than from a hardcoded list in a workflow that would
+    drift the first time an app gains or loses the badge.
+
+    It exits non-zero on a missing sibling instead of skipping it. A skip would
+    turn a failed checkout into an empty target list, and a live check with no
+    targets passes - which is the failure mode this whole gate exists to stop.
+    """
+    found = []
+    for member in FAMILY:
+        slug = member["slug"]
+        repo_dir = os.path.join(REPOS_DIR, slug)
+        if not os.path.exists(os.path.join(repo_dir, "readme_config.yml")):
+            print(f"No readme_config.yml for family member {slug} at {repo_dir}")
+            print("--list-pwa-urls needs every family repo checked out side by side.")
+            sys.exit(1)
+        config = load_config(repo_dir)
+        if not config.get("pwa"):
+            continue
+        url = config.get("web_url")
+        if not url:
+            print(f"{slug} claims pwa: true but has no web_url to check it against")
+            sys.exit(1)
+        found.append((slug, url))
+
+    if not found:
+        print("No family repo claims pwa: true, so there is nothing to check live.")
+        sys.exit(1)
+    return found
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Generate ninja app READMEs from per-app readme_config.yml.",
@@ -402,22 +536,51 @@ def main():
         help="Verify only. Generates in memory, prints a diff against the "
              "committed README and exits non-zero if they differ. Writes nothing.",
     )
+    parser.add_argument(
+        "--list-pwa-urls",
+        action="store_true",
+        help="Print the deployed URL of every family repo claiming `pwa: true`, "
+             "one per line, and exit. Feeds scripts/ci/pwa_live_check.mjs so "
+             "that which apps claim the badge is stated once, here.",
+    )
     args = parser.parse_args()
+
+    if args.list_pwa_urls:
+        for _slug, url in pwa_urls():
+            print(url)
+        return
 
     repos = resolve_repos(args.repo)
     template = load_template()
     out_of_sync = []
+    false_claims = []
 
     for repo in repos:
         repo_dir = os.path.join(REPOS_DIR, repo)
         print(f"{'Checking' if args.check else 'Generating'} README for {repo}...")
         config = load_config(repo_dir)
+
+        # Checked before generating, and the repo is then SKIPPED. Exiting at the
+        # end is not enough: write_readme would already have put the false badge
+        # on disk, and the workflow_dispatch path commits whatever it finds there,
+        # so a failing run would still ship the claim it just rejected.
+        problems = validate_pwa_claim(config)
+        if problems:
+            for problem in problems:
+                print(f"  PWA_CLAIM_PROBLEM {repo}: {problem}")
+            false_claims.append(repo)
+            continue
+
         content = generate(config, template)
         if args.check:
             if not check_readme(repo_dir, content):
                 out_of_sync.append(repo)
         else:
             write_readme(repo_dir, content)
+
+    if false_claims:
+        print(f"\nFalse PWA claim: {', '.join(sorted(set(false_claims)))}")
+        sys.exit(1)
 
     if out_of_sync:
         print(f"\nOut of sync: {', '.join(out_of_sync)}")
