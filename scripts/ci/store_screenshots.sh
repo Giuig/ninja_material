@@ -102,6 +102,41 @@ adb_ shell input keyevent KEYCODE_WAKEUP
 adb_ shell wm dismiss-keyguard
 adb_ shell cmd uimode night yes
 
+# An ANR or crash dialog is a focusable system window: it covers the app, dims
+# everything behind it, and still screencaps as a valid PNG of the right size.
+# Run 47221617548 shipped five such pictures as valid, the Pixel Launcher having
+# ANR-ed over auraninja. Suppressing the dialogs is the prevention; the focused-
+# window record at each shot below is the detection, because a setting that was
+# accepted is not evidence that nothing covered the app.
+prev_hide=$(adb_ shell settings get global hide_error_dialogs | tr -d '\r')
+echo "hide_error_dialogs before: $prev_hide" >> "$LOGS/demo.txt"
+adb_ shell settings put global hide_error_dialogs 1
+
+# That setting stops the NEXT dialog; it does not retract one already on screen, and the
+# launcher can ANR during boot, before this script runs. Such a window holds focus, covers
+# the app and dims every picture, so clear it here and fail fast if it will not go: a whole
+# emulator session spent producing dimmed pictures is worse than an early, clear failure.
+dialog_clear=1
+for attempt in 1 2 3; do
+  boot_focus=$(adb_ shell dumpsys window 2>/dev/null | grep -m1 'mCurrentFocus' | tr -d '\r')
+  case "$boot_focus" in
+    *"Application Not Responding"*|*"Application Error"*)
+      echo "dialog up before capture (attempt $attempt): $boot_focus" >> "$LOGS/status.txt"
+      dialog_clear=0
+      adb_ shell input keyevent KEYCODE_BACK
+      sleep 2
+      ;;
+    *)
+      dialog_clear=1
+      break
+      ;;
+  esac
+done
+if [ "$dialog_clear" -ne 1 ]; then
+  echo "a system dialog could not be dismissed; every picture would be dimmed" >> "$LOGS/status.txt"
+  failed=1
+fi
+
 # Record what demo mode and the install touch, to restore it at the end.
 prev_demo=$(adb_ shell settings get global sysui_demo_allowed | tr -d '\r')
 echo "sysui_demo_allowed before: $prev_demo" >> "$LOGS/demo.txt"
@@ -187,6 +222,11 @@ capture_loop() {
       done_count=$((done_count + 1))
       name=$(grep 'E2E_METRIC store_shot=' "$LOGS/flutter_log.txt" | sed -n "${done_count}p" | sed 's/.*store_shot=//' | tr -d '\r ')
       adb_ exec-out screencap -p > "$OUT/$name.png" 2> "$LOGS/screencap_$name.err"
+      # After the picture, never before: the query costs a few hundred ms and the
+      # shot's timing is what makes it look right. A window that covered the shot
+      # is still up a moment later.
+      focus=$(adb_ shell dumpsys window 2>/dev/null | grep -m1 'mCurrentFocus' | tr -d '\r')
+      printf '%s\t%s\n' "$name" "$focus" >> "$LOGS/focus.txt"
       echo "$(date +%T) captured $name ($(wc -c < "$OUT/$name.png") bytes)" >> "$LOGS/capture.txt"
     done
     sleep 0.2
@@ -255,6 +295,33 @@ touch "$OUT/.stop"
 wait "$capture_pid" 2>/dev/null || true
 rm -f "$OUT/.stop"
 
+# Every picture must have been taken while the app owned the focused window.
+# Fails closed: a shot with no record is a problem too, so a detector that broke
+# fails the run instead of passing it in silence, which is the exact defect this
+# check exists to repair.
+: > "$LOGS/obstructed.txt"
+for png in "$OUT"/*.png; do
+  [ -e "$png" ] || continue
+  shot=$(basename "$png" .png)
+  line=$(awk -F'\t' -v s="$shot" '$1==s{v=$2} END{print v}' "$LOGS/focus.txt" 2>/dev/null)
+  case "$line" in
+    '') echo "$shot: no focused-window record" >> "$LOGS/obstructed.txt" ;;
+    # " $PKG/" and not "$PKG": Android titles an error window
+    # "Application Not Responding: <package>", which contains the package and would
+    # otherwise be accepted as the app owning the screen - the very defect this
+    # check exists to catch. Only the activity form "Window{hash u0 pkg/activity}"
+    # has the slash. It also rejects a different package that merely starts with
+    # ours.
+    *" $PKG/"*) ;;
+    *) echo "$shot: app not frontmost, focus was $line" >> "$LOGS/obstructed.txt" ;;
+  esac
+done
+if [ -s "$LOGS/obstructed.txt" ]; then
+  echo "occluded shots (logs/obstructed.txt):" >> "$LOGS/status.txt"
+  sed 's/^/  /' "$LOGS/obstructed.txt" >> "$LOGS/status.txt"
+  failed=1
+fi
+
 # Put the system back.
 demo exit
 if [ "$prev_24h" = "null" ] || [ -z "$prev_24h" ]; then
@@ -266,6 +333,11 @@ if [ "$prev_demo" = "null" ] || [ -z "$prev_demo" ]; then
   adb_ shell settings delete global sysui_demo_allowed >> "$LOGS/demo.txt" 2>&1
 else
   adb_ shell settings put global sysui_demo_allowed "$prev_demo" >> "$LOGS/demo.txt" 2>&1
+fi
+if [ "$prev_hide" = "null" ] || [ -z "$prev_hide" ]; then
+  adb_ shell settings delete global hide_error_dialogs >> "$LOGS/demo.txt" 2>&1
+else
+  adb_ shell settings put global hide_error_dialogs "$prev_hide" >> "$LOGS/demo.txt" 2>&1
 fi
 
 if [ -n "$stream_pid" ]; then
@@ -304,6 +376,14 @@ for name in sorted(os.listdir(out)):
         problems.append(f"{name}: {w}x{h}, expected {width}x{height}")
 if len(shots) < expected:
     problems.append(f"{len(shots)} valid PNGs, expected {expected}")
+
+# Occlusion, recorded by the shell above. A dialog over the app produces a PNG of
+# exactly the right size, so size and count cannot see it.
+obstructed = os.path.join(out, "logs", "obstructed.txt")
+if os.path.exists(obstructed):
+    for line in open(obstructed, encoding="utf-8"):
+        if line.strip():
+            problems.append(line.strip())
 
 # Theme pixel check. THEME_PROBE is "RRGGBB" or "RRGGBB@shot,shot": the colour the app's
 # ColorScheme.fromSeed(...).primary resolves to in dark mode (NOT the seed itself; the
