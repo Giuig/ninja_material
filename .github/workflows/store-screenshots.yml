@@ -218,7 +218,12 @@ jobs:
       - name: Build profile APK
         env:
           GRADLE_OPTS: '-Xmx3G'
-        run: flutter build apk --profile --target "$SHOTS_TARGET" --target-platform android-x64
+        run: |
+          # --no-tree-shake-icons: decisioninja stores an option's icon as a codePoint and
+          # rebuilds the IconData from it, which the icon tree-shaker refuses to compile.
+          # Every app here is tiny and this APK is a throwaway, so the size cost is moot.
+          flutter build apk --profile --target "$SHOTS_TARGET" \
+            --target-platform android-x64 --no-tree-shake-icons
 
       # The Pixel 4a hardware profile is 1080x2340 at 440 dpi. If this runner's
       # command-line tools do not list it, fall back to the same size and density

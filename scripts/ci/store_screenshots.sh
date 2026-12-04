@@ -79,6 +79,21 @@ logcat_pid=""
 adb_() { adb -s "$DEVICE" "$@"; }
 demo() { adb_ shell am broadcast -a com.android.systemui.demo -e command "$@" >> "$LOGS/demo.txt" 2>&1; }
 
+# The ANR and crash window titles in a window dump, deduplicated, space separated;
+# empty when there is none. Reads the dump on stdin.
+#
+# A function and not an inline pipe, because the arm that fails a covered shot is
+# worthless if what feeds it silently stops matching: a no-op here would write "none"
+# for every shot and every fixture would still pass. The test drives this with a
+# recorded dump, so the grep is covered as well as the verdict.
+#
+# "[^}]*" stops at the window title's closing brace. Android titles these windows
+# "Application Not Responding: <process>" and "Application Error: <process>".
+dialog_titles() {
+  grep -o 'Application Not Responding: [^}]*\|Application Error: [^}]*' \
+    | sort -u | tr '\n' ' '
+}
+
 adb_ wait-for-device
 for _ in $(seq 1 90); do
   [ "$(adb_ shell getprop sys.boot_completed | tr -d '\r')" = "1" ] && break
@@ -225,8 +240,22 @@ capture_loop() {
       # After the picture, never before: the query costs a few hundred ms and the
       # shot's timing is what makes it look right. A window that covered the shot
       # is still up a moment later.
-      focus=$(adb_ shell dumpsys window 2>/dev/null | grep -m1 'mCurrentFocus' | tr -d '\r')
-      printf '%s\t%s\n' "$name" "$focus" >> "$LOGS/focus.txt"
+      #
+      # One dump, four fields, because a second adb round trip per shot is the
+      # expensive part. Field 4 is the only one anything fails on; "none" is
+      # written deliberately so that an empty field means a probe that broke.
+      #
+      # Fields 3 and 5 are measurements, not assertions. Once a run shows what
+      # appwins reads on a good capture, "the app has at least one window" can
+      # become a real check - asserting on a format nobody has seen yet is what
+      # failed tvninja's four correct pictures.
+      win=$(adb_ shell dumpsys window 2>/dev/null | tr -d '\r' | tr '\t' ' ')
+      focus=$(printf '%s\n' "$win" | grep -m1 'mCurrentFocus')
+      fapp=$(printf '%s\n' "$win" | grep -m1 'mFocusedApp')
+      dialogs=$(printf '%s\n' "$win" | dialog_titles)
+      appwins=$(printf '%s\n' "$win" | grep -cF " $PKG/")
+      printf '%s\t%s\t%s\t%s\t%s\n' "$name" "${focus:-}" "${fapp:--}" \
+        "${dialogs:-none}" "${appwins:--}" >> "$LOGS/focus.txt"
       echo "$(date +%T) captured $name ($(wc -c < "$OUT/$name.png") bytes)" >> "$LOGS/capture.txt"
     done
     sleep 0.2
@@ -295,32 +324,56 @@ touch "$OUT/.stop"
 wait "$capture_pid" 2>/dev/null || true
 rm -f "$OUT/.stop"
 
-# Every picture must have been taken while the app owned the focused window.
-# Fails closed: a shot with no record is a problem too, so a detector that broke
-# fails the run instead of passing it in silence, which is the exact defect this
-# check exists to repair.
+# Was anything covering the app when each picture was taken? The failure this catches is
+# a system error dialog: run 47221617548 shipped five dimmed pictures as valid, the Pixel
+# Launcher having ANR-ed over auraninja, and PNG magic, size and shot count all passed.
+#
+# It fails on the dialog itself, not on who holds input focus. An earlier version failed
+# any shot whose focused window was not ours and rejected all four of tvninja's correct
+# pictures in run 47290521024, where mCurrentFocus named the launcher while the app was
+# plainly rendering and flutter drive exited 0. Focus and the focused app are recorded
+# below instead, as notes, until a run shows which of them tracks what is on screen here.
+#
+# Still fails closed: a missing or malformed record is a broken probe, and a probe whose
+# result is unknown is not evidence that nothing covered the app - the exact defect this
+# check exists to repair. Hence the literal "none", written by the probe when it looked
+# and found no dialog, which an absent field cannot imitate.
 : > "$LOGS/obstructed.txt"
+: > "$LOGS/focus-notes.txt"
 for png in "$OUT"/*.png; do
   [ -e "$png" ] || continue
   shot=$(basename "$png" .png)
-  line=$(awk -F'\t' -v s="$shot" '$1==s{v=$2} END{print v}' "$LOGS/focus.txt" 2>/dev/null)
-  case "$line" in
-    '') echo "$shot: no focused-window record" >> "$LOGS/obstructed.txt" ;;
-    # " $PKG/" and not "$PKG": Android titles an error window
-    # "Application Not Responding: <package>", which contains the package and would
-    # otherwise be accepted as the app owning the screen - the very defect this
-    # check exists to catch. Only the activity form "Window{hash u0 pkg/activity}"
-    # has the slash. It also rejects a different package that merely starts with
-    # ours.
+  rec=$(awk -F'\t' -v s="$shot" '$1==s{v=$0} END{print v}' "$LOGS/focus.txt" 2>/dev/null)
+  probe=$(printf '%s' "$rec" | cut -f2)
+  dialogs=$(printf '%s' "$rec" | cut -f4)
+  case "${probe:-}/${dialogs:-}" in
+    # No record at all, or either field empty: the probe did not run or did not finish.
+    /*|*/) echo "$shot: no window record - the probe did not run" >> "$LOGS/obstructed.txt" ;;
+    */none) ;;
+    *) echo "$shot: a system dialog was on screen - $dialogs" >> "$LOGS/obstructed.txt" ;;
+  esac
+  # A note, never a verdict. " $PKG/" and not "$PKG" because Android titles an error
+  # window "Application Not Responding: <package>", which contains the package; only the
+  # activity form "Window{hash u0 pkg/activity}" has the slash.
+  case "${probe:-}" in
     *" $PKG/"*) ;;
-    *) echo "$shot: app not frontmost, focus was $line" >> "$LOGS/obstructed.txt" ;;
+    *) echo "$shot: focus was elsewhere - $probe" >> "$LOGS/focus-notes.txt" ;;
   esac
 done
-if [ -s "$LOGS/obstructed.txt" ]; then
-  echo "occluded shots (logs/obstructed.txt):" >> "$LOGS/status.txt"
-  sed 's/^/  /' "$LOGS/obstructed.txt" >> "$LOGS/status.txt"
-  failed=1
-fi
+case $([ -s "$LOGS/focus-notes.txt" ] && echo notes) in
+  notes)
+    echo "focused window was not the app (a note, not a failure):" >> "$LOGS/status.txt"
+    sed 's/^/  /' "$LOGS/focus-notes.txt" >> "$LOGS/status.txt"
+    ;;
+esac
+case $([ -s "$LOGS/obstructed.txt" ] && echo covered) in
+  covered)
+    echo "covered shots (logs/obstructed.txt):" >> "$LOGS/status.txt"
+    sed 's/^/  /' "$LOGS/obstructed.txt" >> "$LOGS/status.txt"
+    failed=1
+    ;;
+esac
+# --- end occlusion check ---
 
 # Put the system back.
 demo exit
