@@ -195,10 +195,16 @@ def build_web_section(config: dict) -> str:
     colour = (config.get("_brand_color") or "#2EA44F").lstrip("#")
     # shields.io escaping: "-" doubles, "_" doubles, the rest is percent-encoded.
     label = quote(f"Launch {name}".replace("_", "__").replace("-", "--"), safe="")
-    # `logo=pwa` claims the app installs, so it is opt-in per app via `pwa: true`
-    # and should only be set where the deployed build really registers a service
-    # worker and links a standalone manifest. shields renders the mark in
-    # whitesmoke on a coloured badge, so no logoColor is needed.
+    # `logo=pwa` claims the app installs, so it is opt-in per app via `pwa: true`.
+    # Set it only where the DEPLOYED build is actually installable, and measure
+    # that rather than infer it: beforeinstallprompt must fire on the live page.
+    # That needs HTTPS plus a standalone manifest with 192 and 512 icons. It does
+    # NOT need a service worker, and no ninja app has one: Flutter serves only its
+    # cleanup stub, which unregisters itself on activate and caches nothing, so
+    # navigator.serviceWorker.getRegistrations() comes back empty. Measured for all
+    # three apps on 2026-12-04; the previous wording here demanded a registered
+    # service worker and so contradicted every app it governed.
+    # shields renders the mark in whitesmoke on a coloured badge, so no logoColor.
     logo = "&logo=pwa" if config.get("pwa") else ""
     badge = f"https://img.shields.io/badge/{label}-{colour}?style=for-the-badge{logo}"
     note = config.get("web_note", "")
