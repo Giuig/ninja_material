@@ -1,0 +1,125 @@
+name: PWA Live Check
+
+# Does every app claiming the `pwa: true` badge actually offer to install, on its
+# deployed site? The other half of the claim lives in the repo and is enforced on
+# every pull request by validate_pwa_claim in scripts/generate_readme.py
+# (ninja_material's own ci.yml runs its test). This one needs the deployed site,
+# so it cannot be a pull-request check: there is nothing to point a browser at
+# until web-deploy has run.
+#
+# Manual for now, on purpose. Making it automatic means either a schedule, which
+# is a standing commitment nobody asked for, or a call from each app's
+# web-deploy. If it becomes the latter, it follows the convention in this folder:
+# rename to pwa-live-check.yml with a workflow_call trigger and add a shim per
+# app, the same shape as readme-sync.yml. One file here is enough while the only
+# caller is a person.
+#
+# Why this exists at all: the badge's criterion used to live in a comment, and it
+# asked for a registered service worker. No ninja app has ever had one - Flutter
+# serves a cleanup stub that unregisters itself - so the rule contradicted every
+# app it governed, for months, while auraninja carried the badge. Nothing could
+# say so, because nothing was measuring.
+on:
+  workflow_dispatch:
+    inputs:
+      control-url:
+        description: >
+          An HTTPS page that must NOT be installable, run alongside the apps. It
+          is what makes a green run mean something: with the browser misconfigured
+          the event fires for nothing at all, so a run of apps-only would pass
+          while measuring nothing. The default is example.com because the only
+          requirements are HTTPS, a 200, and no web app manifest.
+        required: false
+        default: 'https://example.com/'
+
+jobs:
+  live:
+    name: Deployed apps offer to install
+    runs-on: ubuntu-latest
+    steps:
+      # All four family repos, side by side under $GITHUB_WORKSPACE, because
+      # --list-pwa-urls reads every member's readme_config.yml and fails on a
+      # missing one rather than quietly checking fewer apps.
+      - name: Check out ninja_material
+        uses: actions/checkout@v4
+        with:
+          path: ninja_material
+
+      - name: Check out auraninja
+        uses: actions/checkout@v4
+        with:
+          repository: Giuig/auraninja
+          path: auraninja
+
+      - name: Check out tvninja
+        uses: actions/checkout@v4
+        with:
+          repository: Giuig/tvninja
+          path: tvninja
+
+      - name: Check out decisioninja
+        uses: actions/checkout@v4
+        with:
+          repository: Giuig/decisioninja
+          path: decisioninja
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install PyYAML
+        run: pip install pyyaml
+
+      - name: Which apps claim the badge
+        id: urls
+        # Asked of the generator rather than listed here, so the answer comes
+        # from the same readme_config.yml files that emit the badge. A workflow
+        # with its own list would go stale the first time an app gains or drops
+        # `pwa: true`, and would go stale silently.
+        run: |
+          urls=$(python ninja_material/scripts/generate_readme.py --list-pwa-urls)
+          echo "$urls"
+          echo "list=$(echo $urls | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install playwright-core
+        # playwright-core only: no browser download, the runner's Chrome is used.
+        # Same approach as auraninja's web_e2e.yml.
+        working-directory: ninja_material/scripts/ci
+        run: npm ci --no-audit --no-fund
+
+      - name: Check for Chrome
+        id: chrome
+        run: |
+          if command -v google-chrome >/dev/null 2>&1; then
+            google-chrome --version
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "google-chrome not found on this runner image"
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Chrome (runner image has none)
+        if: steps.chrome.outputs.present != 'true'
+        id: setup-chrome
+        uses: browser-actions/setup-chrome@v2.1.2
+        with:
+          chrome-version: stable
+
+      - name: Point the driver at Chrome
+        if: steps.chrome.outputs.present != 'true'
+        run: echo "CHROME_BIN=${{ steps.setup-chrome.outputs.chrome-path }}" >> "$GITHUB_ENV"
+
+      - name: Every claiming app installs, and the control does not
+        working-directory: ninja_material
+        # The control is passed in the same invocation, not a separate step: one
+        # process, one browser setup, so a browser that has stopped reporting
+        # installability fails the run instead of being judged by a step that
+        # never ran.
+        run: >
+          node scripts/ci/pwa_live_check.mjs
+          ${{ steps.urls.outputs.list }}
+          --expect none ${{ github.event.inputs.control-url }}

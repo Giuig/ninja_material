@@ -1,0 +1,9 @@
+{
+  "name": "pwa-live-check",
+  "private": true,
+  "description": "Browser check that a deployed ninja app really offers to install (scripts/ci/pwa_live_check.mjs)",
+  "type": "module",
+  "dependencies": {
+    "playwright-core": "1.65.0"
+  }
+}
